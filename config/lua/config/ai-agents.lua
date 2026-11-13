@@ -76,12 +76,19 @@ local function nvim_root()
   return git_toplevel(cwd) or cwd
 end
 
-local function belongs_here(s)
-  local root = slug(nvim_root())
-  return s == root or vim.startswith(s, root .. "-")
-end
-
 local function is_worktree(s) return vim.startswith(s.path, WORKTREES .. "/") end
+
+-- Does a session / worktree belong to this nvim's repo (or a submodule of it)?
+-- A main-checkout session is judged by its path. A worktree only has its repo
+-- slug to go on, where "a-b" may be submodule b of a or a sibling dir "a-b".
+local function belongs_here(repo, path)
+  local root = nvim_root()
+  if path and not is_worktree({ path = path }) then
+    return path == root or vim.startswith(path, root .. "/")
+  end
+  local rs = slug(root)
+  return repo == rs or vim.startswith(repo, rs .. "-")
+end
 
 local function label(s)
   return s.kind .. ":" .. (is_worktree(s) and s.name or "main") .. (s.guard and "" or " !")
@@ -158,9 +165,9 @@ local function get_buf(s)
   if not ensure_tmux(s) then return nil end
   local buf = vim.api.nvim_create_buf(false, false)
   vim.api.nvim_buf_call(buf, function()
+    -- no cwd: the tmux session has its own, and s.path may since have been deleted
     vim.fn.jobstart({ "env", "-u", "TMUX", "tmux", "attach-session", "-t", "=" .. s.tmux }, {
       term = true,
-      cwd = s.path,
       on_exit = function()
         vim.schedule(function()
           -- Detached (tmux still running): keep the tab, reattach next time.
@@ -260,11 +267,20 @@ local function restore()
     "#{@agent_kind}\t#{@agent_name}\t#{@agent_path}\t#{@agent_repo}\t#{@agent_guard}",
   })
   if not ok then return end
+  local orphans = {}
   for line in out:gmatch("[^\n]+") do
     local kind, name, path, repo, guard = line:match("^(.-)\t(.-)\t(.-)\t(.-)\t(.*)$")
-    if kind and AGENT_CMD[kind] and belongs_here(repo) then
-      add_session(kind, name, path, repo, guard ~= "off")
+    if kind and AGENT_CMD[kind] and belongs_here(repo, path) then
+      if vim.uv.fs_stat(path) then
+        add_session(kind, name, path, repo, guard ~= "off")
+      else
+        table.insert(orphans, kind .. ":" .. name .. " (" .. path .. ")")
+      end
     end
+  end
+  if #orphans > 0 then
+    notify("skipped agent sessions whose directory is gone (tmux still running):\n  "
+      .. table.concat(orphans, "\n  "), vim.log.levels.WARN)
   end
   if #state.sessions > 0 and state.active == 0 then state.active = 1 end
 end
@@ -274,7 +290,7 @@ local function worktrees_here()
   local list = {}
   for _, repo_dir in ipairs(vim.fn.glob(WORKTREES .. "/*", false, true)) do
     local repo = vim.fn.fnamemodify(repo_dir, ":t")
-    if belongs_here(repo) then
+    if belongs_here(repo) then -- worktrees: slug only
       for _, wt in ipairs(vim.fn.glob(repo_dir .. "/*", false, true)) do
         if vim.uv.fs_stat(wt .. "/.git") then
           table.insert(list, { path = wt, name = vim.fn.fnamemodify(wt, ":t"), repo = repo })
